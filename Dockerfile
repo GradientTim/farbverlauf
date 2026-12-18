@@ -1,39 +1,28 @@
-# syntax = docker/dockerfile:1
+# syntax=docker/dockerfile:1
 
-# This Dockerfile is based on the official Bun Dockerfile template:
-# https://bun.sh/guides/ecosystem/docker
+FROM eclipse-temurin:25-jdk AS build
+WORKDIR /src
 
-FROM oven/bun:1 AS base
-WORKDIR /usr/src/app
+# Gradle and the dependencies are kept in the cache mount below, so changing the code does not download them again.
+COPY gradlew gradle.properties settings.gradle.kts build.gradle.kts ./
+COPY gradle gradle
+COPY src/main src/main
 
-# install dependencies into temp directory
-# this will cache them and speed up future builds
-FROM base AS install
-RUN mkdir -p /temp/dev
-COPY package.json bun.lock bunfig.toml /temp/dev/
-RUN cd /temp/dev && bun install --frozen-lockfile
+# gradle.properties asks for 3 GB, which is more than small servers have.
+RUN --mount=type=cache,target=/root/.gradle \
+  ./gradlew shadowJar --no-daemon --console=plain -Dorg.gradle.jvmargs=-Xmx1g
 
-# install with --production (exclude devDependencies)
-RUN mkdir -p /temp/prod
-COPY package.json bun.lock bunfig.toml /temp/prod/
-RUN cd /temp/prod && bun install --frozen-lockfile --production
+FROM eclipse-temurin:25-jre AS release
+WORKDIR /app
 
-# copy node_modules from temp directory
-# then copy all (non-ignored) project files into the image
-FROM base AS prerelease
-COPY --from=install /temp/dev/node_modules node_modules
-COPY . .
+# A new volume takes over the owner of this directory, so the bot can write to it without root.
+RUN useradd --system --uid 10001 --no-create-home bot \
+  && mkdir data \
+  && chown bot:bot data
 
-ENV NODE_ENV=production
+COPY --from=build /src/build/libs/farbverlauf.jar .
 
-# copy production dependencies and source code into final image
-FROM base AS release
-COPY --from=install /temp/prod/node_modules node_modules
-COPY --from=prerelease /usr/src/app/src src
-COPY --from=prerelease /usr/src/app/discord.d.ts .
-COPY --from=prerelease /usr/src/app/tsconfig.json .
-COPY --from=prerelease /usr/src/app/package.json .
+USER bot
+VOLUME /app/data
 
-# run the app
-USER bun
-ENTRYPOINT [ "bun", "run", "src/index.ts" ]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/farbverlauf.jar"]
